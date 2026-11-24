@@ -37,6 +37,8 @@ use crate::server::ServerState;
 use crate::stats::DiskStats;
 
 const DISK_CHECK_BYTES_INTERVAL: usize = 256 * 1024;
+/// How often a recorder stopped by the disk floor checks whether space came back.
+const SPACE_REARM_INTERVAL: Duration = Duration::from_secs(60);
 
 pub enum DiagDeviceCtrlMessage {
     StopRecording,
@@ -72,6 +74,11 @@ pub struct DiagTask {
     bytes_since_space_check: usize,
     low_space_warned: bool,
     latest_packet_timestamp: Option<i64>,
+    /// Set when the disk floor stopped the recording or refused a start;
+    /// cleared by a start that succeeds or an explicit stop. While set, the
+    /// recorder restarts by itself once space comes back (a field
+    /// unit otherwise records nothing until someone notices).
+    paused_for_space: bool,
 }
 
 enum DiagState {
@@ -136,6 +143,7 @@ impl DiagTask {
             bytes_since_space_check: 0,
             low_space_warned: false,
             latest_packet_timestamp: None,
+            paused_for_space: false,
         }
     }
 
@@ -151,12 +159,14 @@ impl DiagTask {
             self.min_space_to_continue_mb,
         ) {
             DiskSpaceCheck::Critical(mb) | DiskSpaceCheck::Warning(mb) => {
+                self.paused_for_space = true;
                 return Err(RecordingStoreError::InsufficientDiskSpace(
                     mb,
                     self.min_space_to_start_mb,
                 ));
             }
             DiskSpaceCheck::Ok(mb) => {
+                self.paused_for_space = false;
                 info!("Starting recording with {}MB disk space available", mb);
             }
             DiskSpaceCheck::Failed => {}
@@ -305,6 +315,31 @@ impl DiagTask {
     /// A start that came with no reply channel (the one at daemon startup, or
     /// the power button) has no caller to hand an error to. Log it and send it
     /// to the notification channel, so a refused start isn't silent.
+    /// Restart a recording the disk floor stopped, once there is room again.
+    /// Returns true when a recording was started. A start still short of
+    /// space stays paused and says nothing, so this can run every minute.
+    async fn rearm_if_space_returned(&mut self, qmdl_store: &mut RecordingStore) -> bool {
+        if !self.paused_for_space || matches!(self.state, DiagState::Recording { .. }) {
+            return false;
+        }
+        match self.start(qmdl_store).await {
+            Ok(()) => {
+                let msg = "Disk space recovered, recording resumed automatically".to_string();
+                info!("{msg}");
+                self.notification_channel
+                    .send(Notification::new(NotificationType::Warning, msg, None))
+                    .await
+                    .ok();
+                true
+            }
+            Err(RecordingStoreError::InsufficientDiskSpace(..)) => false,
+            Err(e) => {
+                warn!("couldn't resume recording after the disk floor: {e}");
+                false
+            }
+        }
+    }
+
     async fn report_unanswered_start(&mut self, result: Result<(), RecordingStoreError>) {
         if let Err(e) = result {
             let reason = format!("Recording did not start: {e}");
@@ -384,6 +419,7 @@ impl DiagTask {
                             .ok();
 
                         self.stop(qmdl_store, Some(reason)).await;
+                        self.paused_for_space = true;
                         return;
                     }
                     DiskSpaceCheck::Warning(mb) if !self.low_space_warned => {
@@ -513,8 +549,17 @@ pub fn run_diag_read_thread(
             .send(DiagDeviceCtrlMessage::StartRecording { response_tx: None })
             .await
             .unwrap();
+        let mut space_tick = tokio::time::interval(SPACE_REARM_INTERVAL);
+        space_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = space_tick.tick() => {
+                    // Take the store lock only when there is something to resume.
+                    if diag_task.paused_for_space {
+                        let mut qmdl_store = qmdl_store_lock.write().await;
+                        diag_task.rearm_if_space_returned(qmdl_store.deref_mut()).await;
+                    }
+                }
                 msg = qmdl_file_rx.recv() => {
                     match msg {
                         Some(DiagDeviceCtrlMessage::StartRecording { response_tx }) => {
@@ -528,6 +573,8 @@ pub fn run_diag_read_thread(
                             }
                         },
                         Some(DiagDeviceCtrlMessage::StopRecording) => {
+                            // An explicit stop means stay stopped, space or not.
+                            diag_task.paused_for_space = false;
                             let mut qmdl_store = qmdl_store_lock.write().await;
                             diag_task.stop(qmdl_store.deref_mut(), None).await;
                         },
@@ -841,6 +888,127 @@ mod tests {
 
         assert!(notifications.try_recv().is_ok());
         assert!(store.manifest.entries.is_empty());
+    }
+
+    /// Seen on an Inseego M2100: the floor refused the boot start (42.9 < 60 MB).
+    /// A harvest then freed 139.5 MB, and the daemon still recorded nothing
+    /// until someone sent a start. Once space is back, the recorder resumes.
+    #[tokio::test]
+    async fn a_start_refused_for_space_resumes_once_space_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        let (mut task, mut notifications) = make_task_with_notifications(u64::MAX);
+        let refused = task.start(&mut store).await;
+        assert!(refused.is_err());
+        assert!(task.paused_for_space);
+
+        // Still short of space: stays paused, says nothing, makes no entry.
+        assert!(!task.rearm_if_space_returned(&mut store).await);
+        assert!(task.paused_for_space);
+        assert!(notifications.try_recv().is_err());
+        assert!(store.manifest.entries.is_empty());
+
+        task.min_space_to_start_mb = 0; // the harvest freed the store
+        assert!(task.rearm_if_space_returned(&mut store).await);
+        assert!(!task.paused_for_space);
+        assert!(matches!(task.state, DiagState::Recording { .. }));
+        assert_eq!(store.manifest.entries.len(), 1);
+        assert!(notifications.try_recv().is_ok(), "the resume is announced");
+        task.stop(&mut store, None).await;
+    }
+
+    /// The field shape (seen on an Inseego M2100): a RUNNING recording
+    /// hits the continue floor inside process_container and stops. That stop
+    /// must leave the recorder paused, so space coming back resumes it.
+    #[tokio::test]
+    async fn the_floor_stop_while_recording_resumes_once_space_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        let (mut task, _n) = make_task_with_notifications(0);
+        task.start(&mut store).await.unwrap();
+        assert!(!task.paused_for_space);
+
+        task.min_space_to_continue_mb = u64::MAX; // the store is now "full"
+        task.bytes_since_space_check = DISK_CHECK_BYTES_INTERVAL;
+        let empty = MessagesContainer {
+            data_type: DataType::UserSpace,
+            num_messages: 0,
+            messages: vec![],
+        };
+        task.process_container(&mut store, empty).await;
+        assert!(matches!(task.state, DiagState::Stopped));
+        assert!(
+            task.paused_for_space,
+            "the floor stop pauses, it does not end"
+        );
+        let stopped = &store.manifest.entries[0];
+        assert!(
+            stopped
+                .stop_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("critically low")
+        );
+
+        task.min_space_to_continue_mb = 0; // harvested
+        assert!(task.rearm_if_space_returned(&mut store).await);
+        assert_eq!(store.manifest.entries.len(), 2);
+        task.stop(&mut store, None).await;
+    }
+
+    /// An explicit stop means stopped: the re-arm must not override the user.
+    #[tokio::test]
+    async fn an_explicit_stop_is_never_resumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        let (mut task, _n) = make_task_with_notifications(0);
+        task.start(&mut store).await.unwrap();
+        assert!(!task.paused_for_space);
+        task.stop(&mut store, None).await;
+        assert!(!task.rearm_if_space_returned(&mut store).await);
+        assert!(matches!(task.state, DiagState::Stopped));
+    }
+
+    /// A refused start, then the user's stop: the stop clears the pause, so
+    /// a later return of space starts nothing.
+    #[tokio::test]
+    async fn a_stop_after_a_refused_start_clears_the_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        let (mut task, _n) = make_task_with_notifications(u64::MAX);
+        assert!(task.start(&mut store).await.is_err());
+        assert!(task.paused_for_space);
+        // What the StopRecording arm of the loop does.
+        task.paused_for_space = false;
+        task.stop(&mut store, None).await;
+        task.min_space_to_start_mb = 0;
+        assert!(!task.rearm_if_space_returned(&mut store).await);
+        assert!(store.manifest.entries.is_empty());
+    }
+
+    /// A recording that is already running is left alone by the re-arm.
+    #[tokio::test]
+    async fn rearm_never_restarts_a_running_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = RecordingStore::create(dir.path()).await.unwrap();
+        let (mut task, _n) = make_task_with_notifications(0);
+        task.start(&mut store).await.unwrap();
+        task.paused_for_space = true; // even if the flag were stale
+        assert!(!task.rearm_if_space_returned(&mut store).await);
+        assert_eq!(store.manifest.entries.len(), 1);
+        task.stop(&mut store, None).await;
+    }
+
+    /// The loop's StopRecording arm clears the pause (source check: the arm is
+    /// inside the spawned task and has no seam of its own).
+    #[test]
+    fn the_stop_arm_clears_the_pause_before_stopping() {
+        let src = include_str!("diag.rs");
+        let arm = src
+            .find("Some(DiagDeviceCtrlMessage::StopRecording) => {")
+            .expect("stop arm");
+        let next = &src[arm..arm + 400];
+        assert!(next.contains("diag_task.paused_for_space = false;"));
     }
 
     #[tokio::test]
