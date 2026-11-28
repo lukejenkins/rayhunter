@@ -20,4 +20,13 @@ default-members = [
     "telcom-parser",
     "installer",
 ]
+exclude = ["third_party/asn1_codecs_derive"]
 resolver = "2"
+
+# asn1_codecs_derive 0.7.1 (hampi) refuses every CHOICE extension addition on decode
+# ("CHOICE Additions not supported yet."), so an LTE RRC message carrying one, e.g.
+# RRCConnectionRelease with redirectedCarrierInfo nr-r15, never reaches the analyzers.
+# third_party/asn1_codecs_derive is the published 0.7.1 crate plus a decode for them
+# (src/per/choice.rs). 0.7.2 has the same choice.rs.
+[patch.crates-io]
+asn1_codecs_derive = { path = "third_party/asn1_codecs_derive" }
